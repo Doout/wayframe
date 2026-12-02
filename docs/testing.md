@@ -123,3 +123,30 @@ through a diamond, invalidating its four nodes, and invalidating a 512-entry fan
 Both print raw JSON; CI uploads current results with verification reports. These exclude
 remote evidence acquisition and application work. Single invalidation timings are descriptive,
 not latency percentiles.
+
+## HTTP forwarding
+
+Run the loopback forwarding benchmark with 1,000 requests per path per round, five
+rounds, eight concurrent requests and 128-byte responses.
+
+```bash
+mkdir -p target/benchmarks
+cargo run --locked --release -p wayframe-http --example forward_cost -- 1000 5 8 128 \
+  > target/benchmarks/forward-cost.json
+```
+
+The example compares a direct HTTP/1 request with the same request through
+`wayframe_http::forward::Forwarder`. Both paths use pooled connections. It warms
+each path, alternates the order by round, checks every response body and writes
+elapsed time, errors, latency percentiles and individual successful latencies in
+nanoseconds. The client, backend and proxy share two Tokio worker threads. This
+closed-loop benchmark measures forwarding on loopback. Use separate processes for
+per-service CPU and memory measurements.
+
+`Forwarder` accepts a registered HTTP(S) origin and a request with its final
+origin-form path and query. `HeaderPolicy::Proxy` passes Authorization and Cookie
+to that origin and returns Set-Cookie. `HeaderPolicy::Gateway` strips all three.
+Both remove hop-by-hop headers and untrusted client forwarding metadata. The
+transport uses the upstream authority for Host, disables redirects and retries,
+and streams both bodies. Wrap a forwarded response with `hold_response` to release
+an application guard on completion, stream error or disposal.

@@ -6,6 +6,7 @@ pub mod cache;
 mod context;
 pub mod credentials;
 pub mod filters;
+pub mod forward;
 pub mod stream;
 #[cfg(feature = "lb")]
 pub use backend::{BackendId, Upstream};
@@ -108,7 +109,9 @@ pub fn hold_response<T: Send + Unpin + 'static>(response: Response, resource: T)
         ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
             let this = self.get_mut();
             let result = std::pin::Pin::new(&mut this.body).poll_frame(cx);
-            if matches!(result, std::task::Poll::Ready(None)) {
+            if matches!(result, std::task::Poll::Ready(None | Some(Err(_))))
+                || (result.is_ready() && this.body.is_end_stream())
+            {
                 this.resource.take();
             }
             result
@@ -395,17 +398,7 @@ impl GatewayBuilder {
                 "invalid response filter id"
             );
         }
-        let origin: reqwest::Url = self.origin.parse()?;
-        ensure!(
-            matches!(origin.scheme(), "http" | "https")
-                && origin.host_str().is_some()
-                && origin.username().is_empty()
-                && origin.password().is_none()
-                && origin.path() == "/"
-                && origin.query().is_none()
-                && origin.fragment().is_none(),
-            "upstream must be a fixed HTTP(S) origin with no path, query or credentials"
-        );
+        let origin = self.origin.parse::<forward::Origin>()?;
         if let Some(n) = self.inspection_bytes {
             ensure!(
                 n > 0 && n <= 1024 * 1024 && n as u64 <= self.limits.max_request_bytes,
@@ -418,11 +411,7 @@ impl GatewayBuilder {
                 "invalid upstream token"
             );
         }
-        let mut client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .pool_max_idle_per_host(32);
+        let mut client = crate::forward::client_builder();
         if self.http2_prior_knowledge {
             client = client.http2_prior_knowledge();
         }
@@ -449,7 +438,7 @@ impl GatewayBuilder {
             generation: self.generation,
             filters: self.filters,
             cache: self.cache,
-            origin: origin.as_str().trim_end_matches('/').into(),
+            origin,
             preflight: self
                 .preflight
                 .ok_or_else(|| anyhow::anyhow!("supply an explicit preflight pipeline"))?,
@@ -475,7 +464,7 @@ pub struct HttpGateway {
     generation: u64,
     filters: Vec<Arc<dyn ResponseFilter>>,
     cache: Option<Arc<dyn cache::ResponseCache>>,
-    origin: String,
+    origin: forward::Origin,
     preflight: Pipeline<RequestContext>,
     policy: Pipeline<RequestContext>,
     limits: Limits,
@@ -758,19 +747,14 @@ impl HttpGateway {
         #[cfg(feature = "lb")]
         let from_cache = cached_response.is_some();
         // Policies inspect canonical paths; forwarding uses the same canonical path.
-        let mut target: reqwest::Url = self.origin.parse().expect("validated origin");
+        let mut target = self.origin.url.clone();
         target.set_path(&ctx.path);
         #[cfg(feature = "lb")]
         if let Some(backend) = registered {
             target = backend.endpoint.clone();
         }
         target.set_query(parts.uri.query());
-        stream::strip_hop_headers(&mut parts.headers);
-        stream::strip_client_identity(&mut parts.headers);
-        // Never forward arbitrary client baggage or an unvalidated trace context.
-        for name in ["traceparent", "tracestate", "baggage"] {
-            parts.headers.remove(name);
-        }
+        forward::HeaderPolicy::Gateway.request(&mut parts.headers);
         let upstream_span = tracing::info_span!(
             "gateway.upstream",
             otel.kind = "client",
@@ -889,10 +873,7 @@ impl HttpGateway {
         }
         drop(upstream_span);
         let mut headers = result.headers().clone();
-        for name in ["authorization", "proxy-authorization", "set-cookie"] {
-            headers.remove(name);
-        }
-        stream::strip_hop_headers(&mut headers);
+        forward::HeaderPolicy::Gateway.response(&mut headers);
         let response_context = ResponseContext {
             identity: ctx.identity.clone(),
             operation: ctx.operation.clone(),

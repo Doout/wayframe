@@ -68,18 +68,32 @@ pub fn strip_hop_headers(headers: &mut HeaderMap) {
         headers.remove(name);
     }
 }
-pub fn strip_client_identity(headers: &mut HeaderMap) {
+pub(crate) fn strip_proxy_identity(headers: &mut HeaderMap) {
     let names: Vec<HeaderName> = headers
         .keys()
-        .filter(|n| n.as_str().starts_with("x-wayframe-") || n.as_str().starts_with("x-forwarded-"))
+        .filter(|n| {
+            let forwarder_header = |name: &str| {
+                name.starts_with("x-wayframe-")
+                    || name.starts_with("x-forwarded-")
+                    || matches!(name, "x-real-ip" | "x-replaced-path")
+            };
+            let name = n.as_str();
+            forwarder_header(name)
+                || (name.contains('_') && forwarder_header(&name.replace('_', "-")))
+        })
         .cloned()
         .collect();
     for n in names {
         headers.remove(n);
     }
-    for n in ["authorization", "cookie", "forwarded", "host"] {
+    for n in ["forwarded", "host"] {
         headers.remove(n);
     }
+}
+pub fn strip_client_identity(headers: &mut HeaderMap) {
+    strip_proxy_identity(headers);
+    headers.remove(http::header::AUTHORIZATION);
+    headers.remove(http::header::COOKIE);
 }
 /// Error provenance is retained so gateway budgets do not eject healthy upstreams.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,8 +265,10 @@ where
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, StreamError>>> {
-        match self.0.lock() {
-            Ok(mut stream) => stream.as_mut().poll_next(cx),
+        // Body polling already has exclusive access. The mutex makes this stream Sync
+        // for reqwest without taking a lock for each frame.
+        match self.get_mut().0.get_mut() {
+            Ok(stream) => stream.as_mut().poll_next(cx),
             Err(_) => std::task::Poll::Ready(Some(Err(StreamError::Filter))),
         }
     }

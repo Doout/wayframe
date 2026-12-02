@@ -1,6 +1,5 @@
 //! Registered destinations. No client-provided URL can become a forwarding target.
 use anyhow::{ensure, Result};
-use std::time::Duration;
 
 pub struct Upstream {
     pub id: String,
@@ -56,11 +55,7 @@ impl Upstream {
                 "invalid backend credential"
             );
         }
-        let mut client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .pool_max_idle_per_host(32);
+        let mut client = crate::forward::client_builder();
         if self.http2_prior_knowledge {
             client = client.http2_prior_knowledge();
         }
